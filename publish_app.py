@@ -135,36 +135,48 @@ def make_metadata(title, cat, url, repo, branch, desc_es, desc_en):
     }}
 
 
+# Borrador creado por ESTA ejecución, para poder limpiarlo sin tocar los de otras apps.
+DRAFT_ID = None
+
+
+def _auth(token):
+    """El token va en la cabecera: en la cadena de consulta acaba en los registros y en
+    los mensajes de error (y Zenodo responde 403 a esa forma desde algunas redes)."""
+    return {"Authorization": f"Bearer {token}"}
+
+
 def zenodo_publish(base, token, meta, zip_bytes, repo, branch):
-    p = {"access_token": token}
-    r = requests.post(f"{base}/api/deposit/depositions", params=p, json=meta, timeout=60)
+    global DRAFT_ID
+    h = _auth(token)
+    r = requests.post(f"{base}/api/deposit/depositions", headers=h, json=meta, timeout=60)
     r.raise_for_status()
     dep = r.json()
     dep_id, bucket = dep["id"], dep["links"]["bucket"]
-    r = requests.put(f"{bucket}/{repo}-{branch}.zip", params=p, data=zip_bytes, timeout=300)
+    DRAFT_ID = dep_id
+    r = requests.put(f"{bucket}/{repo}-{branch}.zip", headers=h, data=zip_bytes, timeout=300)
     r.raise_for_status()
     r = requests.post(f"{base}/api/deposit/depositions/{dep_id}/actions/publish",
-                      params=p, timeout=60)
+                      headers=h, timeout=60)
     r.raise_for_status()
     pub = r.json()
+    DRAFT_ID = None          # ya está publicado: no es un borrador que limpiar
     concept = pub.get("conceptdoi") or pub.get("doi")
     return concept, pub.get("doi"), pub["links"].get("html", ""), dep_id
 
 
 def cleanup_orphan_drafts(base, token):
-    """Borra depósitos sin publicar (borradores huérfanos de intentos fallidos)."""
-    p = {"access_token": token, "size": 100}
-    r = requests.get(f"{base}/api/deposit/depositions", params=p, timeout=40)
-    if r.status_code != 200:
+    """Borra el borrador que haya dejado ESTA ejecución al fallar a medias.
+
+    Antes borraba todos los depósitos sin enviar de la cuenta, de cualquier app: si había
+    un borrador legítimo de otra app en curso, se perdía. Ahora solo se borra DRAFT_ID.
+    """
+    global DRAFT_ID
+    if DRAFT_ID is None:
         return 0
-    removed = 0
-    for x in r.json():
-        if not x.get("submitted"):
-            d = requests.delete(f"{base}/api/deposit/depositions/{x['id']}",
-                                params={"access_token": token}, timeout=40)
-            if d.status_code == 204:
-                removed += 1
-    return removed
+    d = requests.delete(f"{base}/api/deposit/depositions/{DRAFT_ID}",
+                        headers=_auth(token), timeout=40)
+    DRAFT_ID = None
+    return 1 if d.status_code == 204 else 0
 
 
 # ── CITATION.cff ────────────────────────────────────────────────────────────
