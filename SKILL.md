@@ -12,10 +12,10 @@ Fernando Borrás Rocher (UMH, ORCID 0000-0002-5519-4573) que se publica en
 Por cada app, el flujo completo es:
 
 1. **Zenodo** — archiva el ZIP del repo de GitHub y acuña un **DOI de concepto**
-   (el que apunta siempre a la última versión) con los metadatos estándar del autor.
-2. **CITATION.cff** — genera el fichero de cita con ese DOI y lo sube (commit directo)
-   al repo de la app, para que GitHub muestre el botón *Cite this repository*.
-3. **index.html** — escribe el DOI en la ficha de la app dentro de
+   (el que apunta siempre a la última versión) con todos los autores de la app.
+2. **CITATION.cff** — si el repo ya lo tiene, solo le pone el DOI; si no, lo crea (commit
+   directo), para que GitHub muestre el botón *Cite this repository*.
+3. **index.html** — escribe el DOI, los autores (`aut`) y el año (`y`) en la ficha de la app dentro de
    `github.com/fborrasumh/ia/index.html` y hace commit; si la app es nueva, primero
    inserta su ficha trilingüe (español, inglés y portugués) en el array `apps`.
 
@@ -39,6 +39,22 @@ en GitHub) antes de nada que escriba. Si falta un token, pídelo; recuérdale al
 lo **revoque al terminar** si lo pega en el chat, porque queda en texto plano.
 
 Instala la dependencia si hace falta: `pip install requests --break-system-packages`.
+
+## Autores y año
+
+Los autores salen del `CITATION.cff` del repo de la app, en su mismo orden, y se usan en
+Zenodo y en la ficha del catálogo. Si el repo **no** tiene `CITATION.cff`, el script supone
+que el único autor es Fernando Borrás. Por eso, **si hay coautores, sube antes su
+`CITATION.cff`** al repo (nombre, apellidos, afiliación y ORCID de cada uno; nunca los
+inventes) y confirma con el usuario que todos aceptan la licencia.
+
+En la ficha, el botón «Copiar cita» usa dos campos, que van justo después de `doi`:
+
+- `aut:"Borrás Rocher, F.; Mira Solves, J. J.",` — solo si no es Fernando Borrás en solitario.
+- `y:2026,` — año de publicación. Sin él, la cita cambiaría de año cada enero.
+
+El script los rellena solo. Si editas una ficha a mano, ponlos tú. `--dry-run` enseña los
+autores y la cita que se van a usar: revísalos antes de publicar, porque el DOI es permanente.
 
 ## Uso del script
 
@@ -73,8 +89,7 @@ Tabler (p. ej. `ti-flask`); ver https://tabler.io/icons. Opcionalmente `--tit-es
 (titulación) y `--comp-es/-en/-pt` (competencias); si se omiten, quedan vacíos y el usuario
 los completa luego.
 
-Si el `scripts/publish_app.py` de la skill no acepta `--sub-pt` (versión antigua), usa el
-de `github.com/fborrasumh/ia/publish_app.py`, que es la versión al día.
+Si falta el portugués, el script no se detiene: repite el español en esa parte y avisa.
 
 **Banderas útiles:**
 
@@ -115,18 +130,18 @@ de `github.com/fborrasumh/ia/publish_app.py`, que es la versión al día.
 - **Idempotencia.** Si la app ya tiene un DOI en el índice, el script no vuelve a acuñar
   (imprime que no hay nada que hacer). Se puede relanzar sin miedo a duplicar.
 - **Borradores huérfanos.** Si Zenodo falla a mitad (o el proceso muere), puede quedar un
-  depósito en estado borrador. El script los limpia automáticamente al capturar un error;
-  si publicas por lotes desde fuera del script y algo muere, borra los borradores con una
-  pasada de `GET /api/deposit/depositions` filtrando `submitted == false` y `DELETE`.
+  depósito en estado borrador. El script borra solo el suyo al capturar un error, nunca los de otras apps;
+  si publicas por lotes desde fuera del script y algo muere, mira los borradores con
+  `GET /api/deposit/depositions` (`submitted == false`) y borra solo el de esa app.
 - **No ejecutes procesos largos en segundo plano** esperando que sobrevivan entre turnos:
   el contenedor no los mantiene vivos. Ejecuta en primer plano por lotes.
-- **Metadatos fijos** (autor, ORCID, afiliación UMH, licencia MIT, tipo *Software*,
+- **Metadatos fijos** (licencia MIT, tipo *Software*,
   v1.0.0, idioma español, keywords por categoría, enlace al repo como `isSupplementTo`)
   están codificados en el script para mantener consistencia entre registros. Si el usuario
   pide cambiarlos (p. ej. otra licencia), edita las constantes al principio de
   `scripts/publish_app.py`.
-- **CITATION.cff** se sube por defecto a la rama detectada del repo de la app y actualiza
-  el fichero si ya existía (usa su `sha`).
+- **CITATION.cff** se sube a la rama detectada del repo de la app. Si ya existía, solo cambia
+  la línea `doi`: los autores y lo demás se conservan.
 
 ## Resolución de problemas
 

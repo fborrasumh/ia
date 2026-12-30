@@ -3,8 +3,8 @@
 """
 publish_app.py — Da de alta UNA app nueva del catálogo fborrasumh/ia:
   1. Acuña un DOI de concepto en Zenodo (archivando el ZIP del repo de GitHub).
-  2. Sube un CITATION.cff con ese DOI al repo de la app.
-  3. Escribe el DOI en el index.html de github.com/fborrasumh/ia y hace commit.
+  2. Pone ese DOI en el CITATION.cff del repo de la app (o lo crea si no existe).
+  3. Escribe el DOI, los autores y el año en el index.html de github.com/fborrasumh/ia y hace commit.
 
 Está pensado para ejecutarse de forma repetida y segura: es idempotente por app
 (si la app ya tiene DOI en el índice, no vuelve a acuñar), guarda progreso en
@@ -38,7 +38,7 @@ OPCIONES DE VERIFICACIÓN
 Ver también: SKILL.md para el flujo recomendado y la resolución de problemas.
 """
 
-import argparse, base64, json, os, re, sys, time
+import argparse, base64, io, json, os, re, sys, time, zipfile
 from datetime import date
 
 try:
@@ -55,6 +55,7 @@ CREATOR       = {"name": "Borrás Rocher, Fernando",
                  "affiliation": "Universidad Miguel Hernández de Elche",
                  "orcid": ORCID}
 LICENSE       = "MIT"
+SOLO_AUT      = "Borrás Rocher, F."       # autor que el catálogo pone por defecto
 STATE_FILE    = "zenodo_state.json"
 CATALOG_URL   = "https://fborrasumh.github.io/ia/"
 BASE_KEYWORDS = ["artificial intelligence", "higher education",
@@ -108,6 +109,45 @@ def download_repo_zip(repo, forced_branch=None):
         if r.status_code == 200 and len(r.content) > 200:
             return r.content, branch
     return None, None
+
+
+# ── Autores: salen del CITATION.cff del repo ────────────────────────────────
+def cff_from_zip(zip_bytes):
+    """Texto del CITATION.cff de la raíz del repo, o None si no hay."""
+    with zipfile.ZipFile(io.BytesIO(zip_bytes)) as z:
+        for n in z.namelist():
+            if re.fullmatch(r"[^/]+/CITATION\.cff", n):
+                return z.read(n).decode("utf-8")
+    return None
+
+
+def cff_authors(cff):
+    """Autores del CITATION.cff en formato Zenodo, en su orden. [] si no se entienden."""
+    m = re.search(r"^authors:[ \t]*\n((?:[ \t-].*\n?|\n)+)", cff, re.M)
+    out = []
+    for item in re.split(r"^\s*-\s+", m.group(1), flags=re.M)[1:] if m else []:
+        d = {k: v.strip().strip("\"'") for k, v in re.findall(r"^\s*([\w-]+):[ \t]*(.+?)[ \t]*$", item, re.M)}
+        name = ", ".join(x for x in (d.get("family-names"), d.get("given-names")) if x) or d.get("name")
+        if not name:
+            return []
+        c = {"name": name}
+        if d.get("affiliation"):
+            c["affiliation"] = d["affiliation"]
+        if d.get("orcid"):
+            c["orcid"] = d["orcid"].rstrip("/").split("/")[-1]
+        out.append(c)
+    return out
+
+
+def cite_authors(creators):
+    """[{name: 'Mira Solves, José Joaquín'}, …] → 'Mira Solves, J. J.; …' (campo `aut` del catálogo)."""
+    skip = {"de", "del", "la", "las", "los", "y"}
+    def one(name):
+        fam, _, given = name.partition(", ")
+        ini = " ".join("-".join(x[0] + "." for x in w.split("-") if x)
+                       for w in given.split() if w.lower() not in skip)
+        return f"{fam}, {ini}" if ini else fam
+    return "; ".join(one(c["name"]) for c in creators)
 
 
 # ── Zenodo ──────────────────────────────────────────────────────────────────
@@ -199,6 +239,13 @@ license: {LICENSE}
 """
 
 
+def set_cff_doi(cff, doi):
+    """Pone el DOI en un CITATION.cff que ya existe, sin tocar nada más (autores, título…)."""
+    if re.search(r"^doi:", cff, re.M):
+        return re.sub(r"^doi:.*$", f'doi: "{doi}"', cff, count=1, flags=re.M)
+    return cff.rstrip("\n") + f'\ndoi: "{doi}"\n'
+
+
 # ── index.html ──────────────────────────────────────────────────────────────
 def app_in_index(html, url):
     return f'url:"{url}"' in html
@@ -239,12 +286,17 @@ def insert_app_into_index(html, app):
     return html[:m.start()] + "\n" + obj + html[m.start():]
 
 
-def patch_index_doi(html, url, doi):
-    old = f'url:"{url}", doi:""'
-    new = f'url:"{url}", doi:"{doi}"'
-    if old not in html:
+def index_fields(doi, creators, year):
+    """Campos de la ficha: DOI, `aut` (solo si no es Fernando Borrás en solitario) y `y` (año)."""
+    aut = cite_authors(creators)
+    return (f'doi:"{doi}",' + ("" if aut == SOLO_AUT else f' aut:"{aut}",') + f" y:{year},")
+
+
+def patch_index_doi(html, url, doi, creators, year):
+    m = re.search(re.escape(f'url:"{url}", doi:""') + r',?((?: aut:"[^"]*",| y:\d+,)*)', html)
+    if not m:
         return html, False
-    return html.replace(old, new, 1), True
+    return html[:m.start()] + f'url:"{url}", ' + index_fields(doi, creators, year) + html[m.end():], True
 
 
 # ── main ────────────────────────────────────────────────────────────────────
@@ -299,8 +351,12 @@ def main():
         need_insert = False
     else:
         # app nueva: exige metadatos mínimos
-        missing = [f for f in ("cat", "title", "sub_es", "desc_es", "sub_en", "desc_en",
-                                "sub_pt", "desc_pt")
+        # sin portugués no se aborta (Forja llama sin él): se repite el español y se avisa
+        for f in ("sub", "desc", "tit", "comp"):
+            if not getattr(args, f + "_pt") and getattr(args, f + "_es"):
+                setattr(args, f + "_pt", getattr(args, f + "_es"))
+                print(f"⚠ Falta --{f}-pt: la ficha en portugués llevará el texto en español.")
+        missing = [f for f in ("cat", "title", "sub_es", "desc_es", "sub_en", "desc_en")
                    if not getattr(args, f)]
         if missing:
             sys.exit("La app no está en el índice; faltan metadatos: --"
@@ -310,17 +366,30 @@ def main():
         need_insert = True
 
     print(f"App: {title}  ·  repo: {repo}  ·  cat: {cat}  ·  destino Zenodo: {base}")
+    # 3) descargar el repo; los autores salen de su CITATION.cff
+    zip_bytes, branch = download_repo_zip(repo, args.branch)
+    cff = cff_from_zip(zip_bytes) if zip_bytes else None
+    authors = cff_authors(cff) if cff else []
+    if cff and not authors:
+        sys.exit("El CITATION.cff del repo no tiene autores legibles. Corrígelo antes de publicar.")
+    meta = make_metadata(title, cat, url, repo, branch, desc_es, desc_en)
+    if authors:
+        meta["metadata"]["creators"] = authors
+    creators = meta["metadata"]["creators"]
+    year = int(meta["metadata"]["publication_date"][:4])
+    print("Autores" + ("" if cff else " (sin CITATION.cff en el repo: los de por defecto)") + ": "
+          + "; ".join(c["name"] + (f" [{c['orcid']}]" if c.get("orcid") else " [sin ORCID]") for c in creators))
+    print(f"Cita del catálogo: {cite_authors(creators)} ({year}). {title}")
+
     if args.dry_run:
         print("[dry-run] no se acuña DOI ni se toca GitHub.")
         if need_insert:
             print("[dry-run] se insertaría una ficha nueva en index.html.")
         return
 
-    # 3) descargar el repo y publicar en Zenodo
-    zip_bytes, branch = download_repo_zip(repo, args.branch)
+    # publicar en Zenodo
     if not zip_bytes:
         sys.exit(f"No se pudo descargar el repo {repo} (¿nombre o rama correctos?).")
-    meta = make_metadata(title, cat, url, repo, branch, desc_es, desc_en)
     try:
         concept, vdoi, record, _ = zenodo_publish(base, ztok, meta, zip_bytes, repo, branch)
     except requests.HTTPError as e:
@@ -337,14 +406,14 @@ def main():
 
     if args.no_github:
         print("--no-github: DOI acuñado; no se sube CITATION.cff ni se actualiza el índice.")
-        print(f"   Pega el DOI a mano en index.html: {concept}")
+        print(f"   Pega esto a mano en index.html: {index_fields(concept, creators, year)}")
         return
 
     # 4) CITATION.cff en el repo de la app
-    _, cff_sha = gh_get_file(repo, "CITATION.cff", gtok, ref=branch)
+    old_cff, cff_sha = gh_get_file(repo, "CITATION.cff", gtok, ref=branch)
     gh_put_file(repo, "CITATION.cff",
-                citation_cff(title, repo, url, concept).encode(),
-                "Add CITATION.cff with Zenodo DOI", gtok, branch=branch, sha=cff_sha)
+                (set_cff_doi(old_cff, concept) if old_cff else citation_cff(title, repo, url, concept)).encode(),
+                "CITATION.cff: DOI de Zenodo", gtok, branch=branch, sha=cff_sha)
     print("✓ CITATION.cff subido a", f"{GITHUB_USER}/{repo}")
 
     # 5) actualizar index.html en el repo ia
@@ -358,9 +427,9 @@ def main():
             "tit_en": args.tit_en, "comp_en": args.comp_en,
             "tit_pt": args.tit_pt, "comp_pt": args.comp_pt})
         print("✓ Ficha nueva insertada en index.html")
-    html, ok = patch_index_doi(html, url, concept)
+    html, ok = patch_index_doi(html, url, concept, creators, year)
     if not ok:
-        print(f"⚠ No se pudo escribir el DOI en index.html; añádelo a mano: {concept}")
+        print(f"⚠ No se pudo escribir el DOI en index.html; añádelo a mano: {index_fields(concept, creators, year)}")
     else:
         gh_put_file(INDEX_REPO, INDEX_PATH, html.encode(),
                     f"Añadir DOI de Zenodo para {repo}", gtok, branch="main", sha=index_sha)
